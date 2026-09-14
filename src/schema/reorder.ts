@@ -45,9 +45,88 @@ function classify(block: string): Group {
   return "rest";
 }
 
+/**
+ * Parte el export en bloques por línea en blanco, SIN cortar adentro de un
+ * literal.
+ *
+ * Un `split(/\n\n+/)` pelado —que es lo que había acá— parte al medio
+ * cualquier función cuyo cuerpo tenga una línea en blanco, que en plpgsql es lo
+ * normal. Los pedazos después se clasifican por separado: el fragmento que
+ * arranca con `PERFORM ...` no empieza con CREATE, así que cae en el grupo
+ * "rest" y termina reubicado a metros de su función, entre dos CREATE DOMAIN.
+ * El archivo queda sintácticamente roto y ya no se puede ni parsear ni
+ * ejecutar — y como el baseline es exactamente un archivo que se ejecuta de
+ * arriba a abajo, lo deja inservible.
+ *
+ * Se rastrean las tres formas en que un `\n\n` puede ser contenido y no
+ * separador: dollar quoting (`$$`, `$function$`, cualquier tag), literales
+ * entre comillas simples (con `''` como escape) e identificadores entre
+ * comillas dobles.
+ */
+export function splitBlocks(sql: string): string[] {
+  const blocks: string[] = [];
+  let start = 0;
+  let i = 0;
+
+  // Estado: sólo uno puede estar activo a la vez.
+  let dollarTag: string | null = null;
+  let inSingle = false;
+  let inDouble = false;
+
+  while (i < sql.length) {
+    const rest = sql.slice(i);
+
+    if (dollarTag != null) {
+      if (rest.startsWith(dollarTag)) {
+        i += dollarTag.length;
+        dollarTag = null;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (inSingle) {
+      // `''` adentro de un literal es una comilla escapada, no el cierre.
+      if (rest.startsWith("''")) { i += 2; continue; }
+      if (sql[i] === "'") inSingle = false;
+      i++;
+      continue;
+    }
+
+    if (inDouble) {
+      if (rest.startsWith('""')) { i += 2; continue; }
+      if (sql[i] === '"') inDouble = false;
+      i++;
+      continue;
+    }
+
+    const dollar = /^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/.exec(rest);
+    if (dollar != null) {
+      dollarTag = dollar[0];
+      i += dollarTag.length;
+      continue;
+    }
+    if (sql[i] === "'") { inSingle = true; i++; continue; }
+    if (sql[i] === '"') { inDouble = true; i++; continue; }
+
+    const blank = /^\n\n+/.exec(rest);
+    if (blank != null) {
+      blocks.push(sql.slice(start, i));
+      i += blank[0].length;
+      start = i;
+      continue;
+    }
+
+    i++;
+  }
+
+  blocks.push(sql.slice(start));
+  return blocks;
+}
+
 export function reorderForBootstrap(sql: string, options: { migrationsSchema: string }): string {
-  const blocks = sql
-    .split(/\n\n+/)
+  const blocks = splitBlocks(sql)
     .map((block) => block.replace(/\n+$/, ""))
     .filter((block) => block.length > 0)
     .filter((block) => !isMigrationsBookkeeping(block, options.migrationsSchema));

@@ -284,6 +284,18 @@ ejecutable: `psql` "siempre está" hasta que no está.
 
 ## El reordenamiento del export
 
+**El split respeta el dollar quoting.** Los bloques se separan por línea en
+blanco, pero una línea en blanco DENTRO de un `$$...$$` es contenido, no
+separador. Sin eso, cualquier función plpgsql con un párrafo en el cuerpo
+—que es lo normal— salía cortada en pedazos, y los fragmentos se clasificaban
+por separado: el que arranca con `PERFORM ...` no empieza con CREATE, así que
+caía en el grupo "rest" y terminaba reubicado entre dos `CREATE DOMAIN`. El
+archivo quedaba sintácticamente roto: ni psqldef podía volver a leerlo, ni el
+baseline —que es exactamente un archivo que se ejecuta de arriba a abajo— se
+podía ejecutar. `scripts/compat-test.ts` cubre el round-trip completo.
+
+### Cómo agrupa
+
 `export` reordena lo que devuelve psqldef antes de escribirlo: extensiones y
 tipos, después las tablas, después TODAS las FK, después las funciones y al
 final los triggers. psqldef agrupa por tabla en orden alfabético, así que una

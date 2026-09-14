@@ -13,7 +13,7 @@
  * no tiene locks.
  */
 
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -89,6 +89,42 @@ function scaffold(): string {
   return dir;
 }
 
+/**
+ * Una función plpgsql cuyo cuerpo tiene líneas en blanco — el caso que rompía
+ * el export.
+ *
+ * `reorderForBootstrap` partía el export por `\n\n` sin mirar el dollar
+ * quoting, así que esta función salía cortada en pedazos y los fragmentos
+ * terminaban reubicados en otros grupos. El schema.sql quedaba roto: no se
+ * podía volver a parsear ni ejecutar, y el baseline (que es exactamente un
+ * archivo que se ejecuta de arriba a abajo) quedaba inservible.
+ */
+function addFunctionMigration(dir: string): void {
+  writeFileSync(
+    join(dir, "migrations", "20260101000003_fn.sql"),
+    "-- migrate:up\n" +
+      "CREATE OR REPLACE FUNCTION bump_widget(p_id int) RETURNS int\n" +
+      "    LANGUAGE plpgsql\n" +
+      "    AS $function$\n" +
+      "DECLARE\n" +
+      "    v int;\n" +
+      "BEGIN\n" +
+      "    IF p_id < 0 THEN\n" +
+      "        RAISE EXCEPTION 'id inválido';\n" +
+      "    END IF;\n" +
+      "\n" +
+      "    PERFORM set_config('app.flag', 'on', true);\n" +
+      "\n" +
+      "    UPDATE widgets SET name = name WHERE id = p_id\n" +
+      "    RETURNING id INTO v;\n" +
+      "\n" +
+      "    RETURN v;\n" +
+      "END;\n" +
+      "$function$;\n\n" +
+      "-- migrate:down\nDROP FUNCTION bump_widget(int);\n",
+  );
+}
+
 function addSlowMigration(dir: string): void {
   writeFileSync(
     join(dir, "migrations", "20260101000002_slow.sql"),
@@ -156,6 +192,36 @@ async function main(): Promise<number> {
       )) as { n: number }[];
       check("lock_timeout es configurable en esta versión", rows[0] != null);
     }
+
+    // --- 2b. el export tiene que poder volver a leerse ---------------------
+    section("round-trip del export");
+    addFunctionMigration(dir);
+    const withFn = await phoenix(dir, ["migrate"], url);
+    check("aplica una función plpgsql con líneas en blanco", withFn.code === 0, withFn.out);
+
+    const exported = readFileSync(join(dir, "schema.sql"), "utf8");
+    // Por POSICIÓN, no por bloques: el archivo ahora contiene legítimamente
+    // líneas en blanco dentro del cuerpo, así que partirlo por `\n\n` para
+    // comprobarlo sería repetir el bug que se está testeando. Lo que importa es
+    // que el PERFORM caiga entre el CREATE FUNCTION y su cierre.
+    // No se busca por nombre: psqldef exporta la función calificada con el
+    // esquema y el render cambia entre versiones. Lo que se comprueba es que el
+    // PERFORM caiga entre la apertura y el cierre del dollar quoting — que es
+    // justo lo que el split roto no respetaba.
+    const open = exported.indexOf("$function$");
+    const body = exported.indexOf("PERFORM set_config");
+    const close = exported.indexOf("$function$;", open + 1);
+    check("el cuerpo queda dentro del dollar quoting de su función", open >= 0 && body > open && close > body,
+      `open=${String(open)} body=${String(body)} close=${String(close)}`);
+    check(
+      "la función sobrevive entera en el export",
+      /CREATE (OR REPLACE )?FUNCTION[\s\S]*?PERFORM set_config[\s\S]*?\$function\$;/.test(exported),
+    );
+
+    // La prueba de fuego: psqldef tiene que poder parsear lo que phoenix
+    // escribió. Un export que no se puede volver a leer no sirve de nada.
+    const reparse = await phoenix(dir, ["diff"], url);
+    check("psqldef puede volver a parsear el export", reparse.code === 0 && !/syntax error/.test(reparse.out), reparse.out);
 
     // --- 3. concurrencia: uno gana, el otro sale con 75 ---------------------
     section("concurrencia");
