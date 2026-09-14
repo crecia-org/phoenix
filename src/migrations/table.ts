@@ -33,6 +33,31 @@ export function parseMigrationsTable(value: string): MigrationsTable {
   return { schema, table, qualified: `"${schema}"."${table}"` };
 }
 
+/**
+ * ¿Existe ya la tabla de control?
+ *
+ * Existe para que los comandos de SOLO LECTURA (`status`, `pending`) no tengan
+ * que llamar a `ensureMigrationsTable`, que emite DDL. Ese DDL toma
+ * ACCESS EXCLUSIVE sobre la tabla de control, así que un `phoenix status` en
+ * otra terminal no era una consulta inocente: se sumaba a la pelea por los
+ * locks contra el `migrate` que estuviera corriendo.
+ */
+export async function migrationsTableExists(sql: Bun.SQL, target: MigrationsTable): Promise<boolean> {
+  const rows = (await sql.unsafe(
+    `SELECT 1 AS present FROM information_schema.tables
+      WHERE table_schema = $1 AND table_name = $2`,
+    [target.schema, target.table],
+  )) as { present: number }[];
+  return rows.length > 0;
+}
+
+/**
+ * Emite el DDL de la tabla de control. Solo la llaman los comandos que escriben
+ * y SIEMPRE con el advisory lock ya tomado: los `IF NOT EXISTS` de catálogo no
+ * son atómicos entre sesiones —dos `CREATE SCHEMA IF NOT EXISTS` simultáneos
+ * pueden reventar con duplicate key sobre pg_namespace en vez de ser no-op— así
+ * que la exclusión mutua tiene que venir de afuera.
+ */
 export async function ensureMigrationsTable(sql: Bun.SQL, target: MigrationsTable): Promise<void> {
   await sql.unsafe(`CREATE SCHEMA IF NOT EXISTS "${target.schema}"`);
   await sql.unsafe(
@@ -43,7 +68,13 @@ export async function ensureMigrationsTable(sql: Bun.SQL, target: MigrationsTabl
   );
 }
 
+/**
+ * Las versiones registradas. Una tabla que todavía no existe son cero versiones
+ * aplicadas, no un error: los comandos de solo lectura ya no la crean, así que
+ * este es el estado normal de una base a la que phoenix nunca le corrió nada.
+ */
 export async function appliedVersions(sql: Bun.SQL, target: MigrationsTable): Promise<Set<string>> {
+  if (!(await migrationsTableExists(sql, target))) return new Set();
   const rows = (await sql.unsafe(`SELECT version FROM ${target.qualified}`)) as { version: string }[];
   return new Set(rows.map((row) => row.version));
 }

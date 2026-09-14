@@ -32,3 +32,25 @@ export function indent(text: string, prefix = "    "): string {
     .map((line) => (line === "" ? line : prefix + line))
     .join("\n");
 }
+
+/**
+ * Una antigüedad legible a partir de segundos.
+ *
+ * Se formatea acá y no con `to_char(interval, 'HH24:MI:SS')` en SQL porque ese
+ * formato DESCARTA los días: `to_char(interval '3 days 4 hours', 'HH24:MI:SS')`
+ * devuelve "04:00:00". Un lock tomado hace tres días mostrándose como cuatro
+ * horas es justo el dato que uno mira para decidir si matar una sesión.
+ */
+export function formatAge(seconds: number | null): string | null {
+  if (seconds == null || !Number.isFinite(seconds)) return null;
+  const total = Math.max(0, Math.floor(seconds));
+  const d = Math.floor(total / 86400);
+  const h = Math.floor((total % 86400) / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s2 = total % 60;
+
+  if (d > 0) return `${String(d)}d ${String(h)}h`;
+  if (h > 0) return `${String(h)}h ${String(m).padStart(2, "0")}m`;
+  if (m > 0) return `${String(m)}m ${String(s2).padStart(2, "0")}s`;
+  return `${String(s2)}s`;
+}

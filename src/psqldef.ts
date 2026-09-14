@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { track } from "./children.ts";
 import type { ResolvedConfig } from "./config.ts";
 import { databaseUrl, parsePostgresUrl } from "./db.ts";
 import { resolveBinary } from "./vendor/binaries.ts";
@@ -28,11 +29,16 @@ async function run(config: ResolvedConfig, args: string[], stdin?: string): Prom
     flags.push(`--config=${config.psqldefConfig}`);
   }
 
-  const proc = Bun.spawn([bin, ...flags, ...args, parts.database], {
-    stdin: stdin != null ? new TextEncoder().encode(stdin) : "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  // `track` lo ata a la vida de este proceso: psqldef abre su propia conexión a
+  // la base y, si el CLI se muere sin matarlo, queda colgado esperando locks
+  // con nadie mirando. Ver children.ts.
+  const proc = track(
+    Bun.spawn([bin, ...flags, ...args, parts.database], {
+      stdin: stdin != null ? new TextEncoder().encode(stdin) : "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    }),
+  );
 
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),

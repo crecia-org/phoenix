@@ -99,6 +99,152 @@ de control: si el SQL falla no queda registrada, y si queda registrada es porque
 pasó. `-- migrate:up transaction:false` desactiva eso, y es lo único que permite
 un `CREATE INDEX CONCURRENTLY` (que es justo lo que el linter recomienda).
 
+## Una corrida a la vez
+
+`migrate` y `rollback` toman un **advisory lock de Postgres** antes de tocar
+nada. Si ya hay otra corrida, la segunda no espera: sale de inmediato con exit
+`75` y dice quién tiene la base.
+
+```
+$ phoenix migrate
+! hay otra corrida de phoenix sobre esta base — no se ejecuta nada.
+
+  corrida #3: migrate [20260101000001, 20260101000002], lanzada por phoenix migrate ceft@extreme hace 0s
+  conexión: pid 93443, phoenix migrate ceft@extreme hace 00:00:04 [active]
+
+  Si esa corrida ya no existe, el lock se libera solo al caerse su conexión.
+  No hay nada que borrar a mano.
+```
+
+Exit `75` y no `1` a propósito: un script de CI puede reintentar ante "ocupado"
+y no ante un fallo real.
+
+`status`, `diff` y `pending` son de solo lectura — no toman el lock y no emiten
+DDL, así que contestan con normalidad mientras hay un `migrate` en curso.
+
+### Por qué un advisory lock y no una tabla
+
+Es la decisión de diseño de todo esto. Un advisory lock lo libera **Postgres**
+cuando se cae la conexión, aunque el proceso haya muerto con `kill -9`, la
+terminal se haya cerrado o la máquina se haya apagado. Una fila que dice
+"corriendo" no se entera de nada de eso y queda trabando la base hasta que
+alguien entra a la db a borrarla a mano — que es exactamente el modo de falla
+célebre del `DATABASECHANGELOGLOCK` de Liquibase.
+
+Acá, matar un `migrate` a mitad y volver a correrlo no requiere ninguna
+intervención: el lock ya se soltó solo, y la corrida que quedó abierta se marca
+como abandonada y se sigue.
+
+### El historial (`dbmate.migration_runs`)
+
+Cada corrida que escribe deja una fila con **qué iba a aplicar, anotado antes de
+aplicarlo**, quién la lanzó y cómo terminó. `status` muestra las últimas cinco:
+
+```
+últimas corridas:
+  ok          2026-09-14 15:48:06  migrate  20260101000002 (5.0s)
+              phoenix migrate ceft@extreme
+  abandonada  2026-09-14 15:47:51  migrate  20260101000001, 20260101000002 (15.3s)
+              phoenix migrate ceft@extreme
+              el proceso terminó sin cerrar la corrida
+```
+
+Dos cosas que lo hacen útil y que son fáciles de romper si se toca:
+
+- **Es observabilidad, nunca un candado.** Una fila vieja en `running` no
+  bloquea a nadie: se reconcilia contra `pg_stat_activity` —emparejando por
+  `(pid, backend_start)`, porque Postgres reusa pids— y se sigue. Quien decide
+  si se puede correr es el lock.
+- **Las filas se escriben FUERA de la transacción de la migración.** Si fueran
+  adentro, el `ROLLBACK` de una migración fallida se llevaría puesto el registro
+  del intento, que es justo el caso que uno más necesita ver después.
+
+La tabla vive en el mismo esquema que la de control (`dbmate` por default), así
+que el `target_schema: public` del repo consumidor ya la deja fuera del diff de
+psqldef. No hay que declararla en `schema.sql` ni excluirla de nada.
+
+## `phoenix doctor`
+
+Qué está trabando la base ahora mismo. Existe para no tener que entrar a psql a
+hacer arqueología con `pg_locks` cuando algo se cuelga.
+
+```
+$ phoenix doctor
+quién bloquea a quién:
+  pid 138150  ← bloqueado por 138144
+          psql, active, hace 00:00:04
+          SELECT count(*) FROM widgets
+  pid 138152  ← bloqueado por 138144
+
+  RAÍZ pid 138144  psql, idle in transaction, hace 00:06:12
+          transacción abierta hace 00:06:12
+          ALTER TABLE widgets ADD COLUMN bloqueante int;
+
+Para destrabar hay que terminar la RAÍZ, no a los bloqueados:
+  SELECT pg_terminate_backend(138144);
+  (se imprime, no se ejecuta: matar una sesión ajena es decisión tuya)
+```
+
+Lo importante es la palabra **RAÍZ**: en una cola de bloqueos, matar al pid
+equivocado no destraba nada. Se calcula con `pg_blocking_pids()` — raíz es quien
+bloquea a otros sin estar bloqueado él mismo.
+
+Muestra además las corridas de phoenix abiertas, quién tiene el advisory lock y
+las sesiones `idle in transaction`. Sale `0` si no hay nada trabado y `1` si lo
+hay, así que sirve como chequeo en un script.
+
+Es de solo lectura, no toma el lock y **nunca mata nada**.
+
+## Drift: DDL aplicado por fuera
+
+Cada corrida que escribe guarda una huella (un SHA-256 del export reordenado)
+de cómo quedó la base. La siguiente compara: si el schema cambió y no corrió
+ninguna migración en el medio, el cambio lo hizo alguien a mano.
+
+```
+! la base cambió desde la corrida #2 (2026-09-14 17:06:51) sin que corriera ninguna migración en el medio.
+  Alguien aplicó DDL por fuera de phoenix. Para ver qué: phoenix diff
+  (si el cambio es correcto y el que quedó viejo es database/schema.sql: phoenix export)
+```
+
+**Avisa, no aborta.** Hay razones legítimas para que el schema se mueva por
+fuera (una extensión que crea objetos, otra herramienta, un fix de emergencia);
+lo que no puede pasar es que nadie se entere.
+
+Tres detalles que lo hacen confiable y que es fácil romper si se toca:
+
+- **Se hashea el export REORDENADO**, siempre, aunque el repo tenga
+  `reorderExport: false`. El reordenamiento agrupa en un orden fijo y —clave—
+  descarta todo lo que cuelgue del esquema de migraciones, así que la huella no
+  cambia solo porque nosotros mismos insertamos una fila en `migration_runs`.
+- **Se guarda la versión de psqldef junto al hash.** Actualizar el psqldef
+  vendorizado cambia cómo se renderiza el DDL y por lo tanto cambia todos los
+  hashes de golpe, sin que la base se haya movido. Solo se comparan corridas
+  hechas con la misma versión; si difieren, lo dice y saltea el chequeo.
+- **La referencia es la última corrida que dejó huella, sin pedir que sea
+  exitosa.** Una corrida que falló a mitad igual dejó la base en un estado, y ese
+  es el estado contra el que hay que comparar.
+
+Cuesta un `psqldef --export` de más al empezar (~1.5s contra una base real).
+`--no-drift-check` lo saltea. El export del final se reusa para la huella, así
+que no hay un tercero.
+
+### Timeouts
+
+Ninguna espera es infinita, que era el problema de fondo: el detector de
+deadlocks de Postgres solo rompe *ciclos*, y una cola de espera no es un ciclo
+— no se resuelve nunca sola.
+
+| Variable | Default | Qué hace |
+|---|---|---|
+| `PHOENIX_LOCK_TIMEOUT` | `10s` | Cuánto espera una sentencia por un lock. Subirlo NO destraba nada |
+| `PHOENIX_IDLE_TX_TIMEOUT` | `60s` | Cuánto tolera el servidor una transacción abierta e inactiva antes de cortarla — mata desde el servidor al proceso huérfano que dejó locks tomados |
+| `PHOENIX_STATEMENT_TIMEOUT` | `0` en `migrate`, `30s` en lectura | Tope por sentencia. Sin tope al migrar porque una migración legítima puede tardar lo que tarde |
+
+El CLI además mata a los psqldef/squawk que haya spawneado antes de salir, por
+señal o por excepción: antes sobrevivían al Ctrl+C con su propia conexión
+abierta, esperando locks con nadie mirando.
+
 ## Desarrollo
 
 ```bash

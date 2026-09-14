@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
+import { warn } from "./ui.ts";
 
 /**
  * Lo que cada repo consumidor declara en su `phoenix.config.ts`. Todo tiene
@@ -48,14 +49,33 @@ export interface ResolvedConfig extends Required<Omit<CreciaDbConfig, "transform
 
 const CONFIG_NAMES = ["phoenix.config.ts", "phoenix.config.js", "phoenix.config.json"];
 
+interface FoundConfig {
+  path: string;
+  /**
+   * La búsqueda salió del repo: encontró el config DESPUÉS de pasar por un
+   * directorio con `.git`.
+   *
+   * Casi siempre es un accidente —un `phoenix.config.json` olvidado en el home
+   * que se aplica a cualquier directorio sin config propio— y el síntoma es
+   * desconcertante: los paths salen resueltos contra una raíz que no tiene nada
+   * que ver, sin que nada diga de dónde salieron.
+   */
+  crossedRepoBoundary: boolean;
+}
+
 /** Busca el config hacia arriba desde `from`, como hacen git o tsconfig. */
-function findConfigFile(from: string): string | null {
+function findConfigFile(from: string): FoundConfig | null {
   let dir = resolve(from);
+  let crossed = false;
   for (;;) {
     for (const name of CONFIG_NAMES) {
       const candidate = join(dir, name);
-      if (existsSync(candidate)) return candidate;
+      if (existsSync(candidate)) return { path: candidate, crossedRepoBoundary: crossed };
     }
+    // Se marca DESPUÉS de mirar este directorio: un config que convive con el
+    // `.git` en la raíz del repo es el caso normal, no un cruce.
+    if (existsSync(join(dir, ".git"))) crossed = true;
+
     const parent = resolve(dir, "..");
     if (parent === dir) return null;
     dir = parent;
@@ -64,7 +84,14 @@ function findConfigFile(from: string): string | null {
 
 export async function loadConfig(options: { cwd?: string; configPath?: string } = {}): Promise<ResolvedConfig> {
   const cwd = options.cwd ?? process.cwd();
-  const configPath = options.configPath != null ? resolve(cwd, options.configPath) : findConfigFile(cwd);
+  const found = options.configPath != null ? null : findConfigFile(cwd);
+  const configPath = options.configPath != null ? resolve(cwd, options.configPath) : (found?.path ?? null);
+
+  if (found?.crossedRepoBoundary === true) {
+    warn(`el config en uso está FUERA de este repo: ${found.path}`);
+    warn(`  Todo path relativo se resuelve contra ${resolve(found.path, "..")}, no contra el directorio actual.`);
+    warn(`  Si no era la intención, creá uno acá (phoenix init) o borrá ese archivo.`);
+  }
 
   if (configPath == null) {
     throw new Error(

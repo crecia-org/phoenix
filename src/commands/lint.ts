@@ -3,6 +3,7 @@ import type { ResolvedConfig } from "../config.ts";
 import { listMigrationFiles } from "../migrations/files.ts";
 import { resolveBinary } from "../vendor/binaries.ts";
 import { info, ok } from "../ui.ts";
+import { track } from "../children.ts";
 
 /**
  * Pasa las migraciones por squawk (NOT NULL sin default, índices sin
@@ -35,7 +36,7 @@ export async function lintCommand(config: ResolvedConfig): Promise<number> {
   }
 
   const bin = await resolveBinary("squawk");
-  const proc = Bun.spawn([bin, ...files], { stdout: "inherit", stderr: "inherit" });
+  const proc = track(Bun.spawn([bin, ...files], { stdout: "inherit", stderr: "inherit" }));
   const exitCode = await proc.exited;
   if (exitCode === 0) ok(`squawk no encontró problemas en ${String(files.length)} archivo(s)`);
   return exitCode;

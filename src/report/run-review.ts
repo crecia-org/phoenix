@@ -46,7 +46,7 @@ export async function runReview(diffText: string, options: ReviewOptions): Promi
   let sql: Bun.SQL | null = null;
   if (databaseUrl != null) {
     try {
-      sql = connect(databaseUrl);
+      sql = connect(databaseUrl, { command: "review", statementTimeout: "30s" });
       await sql`SELECT 1`;
     } catch (err) {
       info(`(no se pudo conectar a la DB para calcular impacto: ${err instanceof Error ? err.message : String(err)})\n`);

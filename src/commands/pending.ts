@@ -1,6 +1,6 @@
 import type { ResolvedConfig } from "../config.ts";
 import { displayName, listMigrationFiles, readMigration } from "../migrations/files.ts";
-import { appliedVersions, ensureMigrationsTable, parseMigrationsTable } from "../migrations/table.ts";
+import { appliedVersions, parseMigrationsTable } from "../migrations/table.ts";
 import { connect } from "../db.ts";
 import { parseReviewOptions, runReview } from "../report/run-review.ts";
 import { warn } from "../ui.ts";
@@ -18,11 +18,12 @@ import { warn } from "../ui.ts";
  */
 export async function pendingCommand(config: ResolvedConfig, args: string[]): Promise<number> {
   const table = parseMigrationsTable(config.migrationsTable);
-  const sql = connect();
+  // Solo lectura: no emite DDL ni toma el lock, así que puede correr mientras
+  // hay un `migrate` en curso. (Ver withReader en migrations/runner.ts.)
+  const sql = connect(undefined, { command: "pending", statementTimeout: "30s" });
 
   let blocks: string[];
   try {
-    await ensureMigrationsTable(sql, table);
     const applied = await appliedVersions(sql, table);
     const files = listMigrationFiles(config.migrationsDir).filter((file) => !applied.has(file.version));
 

@@ -1,6 +1,8 @@
+import { killAll } from "./children.ts";
 import { loadConfig } from "./config.ts";
 import { baselineCommand } from "./commands/baseline.ts";
 import { diffCommand } from "./commands/diff.ts";
+import { doctorCommand } from "./commands/doctor.ts";
 import { exportCommand } from "./commands/export.ts";
 import { initCommand } from "./commands/init.ts";
 import { lintCommand } from "./commands/lint.ts";
@@ -10,9 +12,14 @@ import { pendingCommand } from "./commands/pending.ts";
 import { rollbackCommand } from "./commands/rollback.ts";
 import { statusCommand } from "./commands/status.ts";
 import { versionsCommand } from "./commands/versions.ts";
-import { bold, dim, fail, info } from "./ui.ts";
+import { BusyError } from "./migrations/runner.ts";
+import { bold, dim, fail, info, warn } from "./ui.ts";
 
-export const CLI_VERSION = "0.2.0";
+export const CLI_VERSION = "0.4.0";
+
+/** Salida cuando hay otra corrida con el lock. Distinto de 1 a propósito:
+ *  un script de CI puede reintentar ante esto y NO ante un fallo real. */
+export const EXIT_BUSY = 75;
 
 const HELP = `${bold("phoenix")} ${dim(CLI_VERSION)} — migraciones y schema, con psqldef y squawk adentro
 
@@ -30,6 +37,7 @@ ${bold("COMANDOS")}
   lint                pasa las migraciones por squawk
   baseline            genera el snapshot inicial (UNA sola vez por repo)
   init                crea un phoenix.config.ts en el directorio actual
+  doctor              qué está trabando la base ahora mismo
   versions            qué versiones lleva este ejecutable adentro
 
 ${bold("OPCIONES DE migrate")}
@@ -37,6 +45,8 @@ ${bold("OPCIONES DE migrate")}
   --adopt             fuerza REGISTRARLO sin ejecutarlo (base preexistente)
   --force             con --adopt, lo registra aunque la base tenga drift
   --no-export         no re-exporta el schema al terminar
+  --no-drift-check    no compara el schema contra la huella de la corrida
+                       anterior (ahorra un export de ~1.5s)
 
 ${bold("OPCIONES DE diff")}
   --check             sale 1 si hay cualquier diferencia (para CI)
@@ -62,6 +72,27 @@ ${bold("ENTORNO")}
   DATABASE_URL        obligatoria para todo lo que toca la base; también
                       habilita el cálculo de impacto en \`diff --review\`/\`pending\`
   PHOENIX_BIN_DIR     dónde buscar psqldef/squawk si el build no los trae
+  PHOENIX_LOCK_TIMEOUT
+                      cuánto espera una sentencia por un lock (default 10s).
+                      Bajarlo hace que falle antes; subirlo NO destraba nada
+  PHOENIX_STATEMENT_TIMEOUT
+                      tope por sentencia en \`migrate\` (default 0, sin tope):
+                      subilo solo si una migración legítima es larga
+  PHOENIX_IDLE_TX_TIMEOUT
+                      cuánto tolera el servidor una transacción abierta e
+                      inactiva antes de cortarla (default 60s)
+
+${bold("CONCURRENCIA")}
+  migrate y rollback toman un advisory lock de Postgres: si ya hay otra
+  corrida, el segundo sale de inmediato con exit ${String(EXIT_BUSY)} en vez de encolarse.
+  status, diff y pending son de solo lectura y corren igual durante un migrate.
+  El lock lo libera Postgres al caerse la conexión — no hay nada que limpiar
+  a mano si un proceso muere. Si algo parece trabado: phoenix doctor.
+
+${bold("DRIFT")}
+  Cada corrida que escribe guarda una huella del schema. La siguiente compara:
+  si la base cambió y no corrió ninguna migración en el medio, avisa que
+  alguien aplicó DDL por fuera de phoenix. Avisa, no aborta.
 `;
 
 /** Comandos que no necesitan config ni base. */
@@ -123,6 +154,8 @@ export async function main(argv: string[]): Promise<number> {
       return lintCommand(config);
     case "baseline":
       return baselineCommand(config, args);
+    case "doctor":
+      return doctorCommand(config);
     default:
       fail(`comando desconocido: ${command}`);
       info(`  Probá: phoenix --help`);
@@ -130,10 +163,42 @@ export async function main(argv: string[]): Promise<number> {
   }
 }
 
+/**
+ * Mata a los hijos antes de salir.
+ *
+ * Un Ctrl+C mataba solo al proceso bun y dejaba al psqldef que había spawneado
+ * vivo, conectado a la base y esperando locks. La conexión del CLI sí se cierra
+ * sola al morir el proceso, y con ella se libera el advisory lock — por eso acá
+ * no hay nada que "destrabar", solo hijos que despedir.
+ */
+function installSignalHandlers(): void {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    process.on(signal, () => {
+      warn(`recibido ${signal} — cortando`);
+      killAll();
+      info(dim("  El lock y la transacción se liberan solos al cerrarse la conexión."));
+      // 128 + número de señal, como cualquier programa de consola.
+      process.exit(signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 129);
+    });
+  }
+}
+
 export async function run(argv: string[] = Bun.argv.slice(2)): Promise<never> {
+  installSignalHandlers();
   try {
-    process.exit(await main(argv));
+    const code = await main(argv);
+    killAll();
+    process.exit(code);
   } catch (error) {
+    killAll();
+
+    // "Hay otra corrida" no es un crash: el mensaje ya viene armado con quién
+    // la tiene y desde cuándo, y se imprime tal cual, sin stack ni ✗ de error.
+    if (error instanceof BusyError) {
+      warn(error.message);
+      process.exit(EXIT_BUSY);
+    }
+
     fail(error instanceof Error ? error.message : String(error));
     if (process.env.PHOENIX_DEBUG != null && error instanceof Error) {
       process.stderr.write(`\n${error.stack ?? ""}\n`);

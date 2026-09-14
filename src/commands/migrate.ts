@@ -1,11 +1,12 @@
 import type { ResolvedConfig } from "../config.ts";
 import { displayName, listMigrationFiles, type MigrationFile } from "../migrations/files.ts";
-import { applyMigration, pendingMigrations, withRunner, type RunnerContext } from "../migrations/runner.ts";
+import { applyMigration, pendingMigrations, withWriter, type RunnerContext } from "../migrations/runner.ts";
 import { meaningfulDiffLines } from "../psqldef.ts";
 import { dryRunDiff } from "../psqldef.ts";
 import { appliedVersions, publicTableCount, recordVersion, parseMigrationsTable } from "../migrations/table.ts";
+import { compareFingerprint, driftMessage, schemaFingerprint, type Fingerprint } from "../schema/fingerprint.ts";
 import { bold, dim, fail, indent, info, ok, warn } from "../ui.ts";
-import { exportCommand } from "./export.ts";
+import { finishSchema } from "./export.ts";
 
 /**
  * Aplica lo pendiente, resolviendo el baseline solo.
@@ -32,39 +33,54 @@ export async function migrateCommand(config: ResolvedConfig, args: string[]): Pr
   const force = args.includes("--force");
   const skipExport = args.includes("--no-export");
 
-  const unknown = args.filter((a) => !["--baseline", "--adopt", "--force", "--no-export"].includes(a));
+  const skipDrift = args.includes("--no-drift-check");
+
+  const VALID = ["--baseline", "--adopt", "--force", "--no-export", "--no-drift-check"];
+  const unknown = args.filter((a) => !VALID.includes(a));
   if (unknown.length > 0) {
     fail(`opciones desconocidas: ${unknown.join(", ")}`);
-    info("  válidas: --baseline, --adopt, --force, --no-export");
+    info(`  válidas: ${VALID.join(", ")}`);
     return 1;
   }
 
   const table = parseMigrationsTable(config.migrationsTable);
 
-  const exitCode = await withRunner({ migrationsDir: config.migrationsDir, table }, async (ctx) => {
+  return withWriter({ migrationsDir: config.migrationsDir, table, command: "migrate" }, async (ctx) => {
+    // La huella de ANTES: sirve para avisar si alguien tocó la base por fuera
+    // desde la última corrida, y se reusa al final si no hubo nada que aplicar.
+    let fingerprint: Fingerprint | null = skipDrift ? null : await schemaFingerprint(config);
+    if (fingerprint != null) {
+      const message = driftMessage(compareFingerprint(fingerprint, await ctx.lastFingerprint()), config.schemaFile);
+      if (message != null) warn(message);
+    }
+
     const resolved = await resolveBaseline(ctx, config, { decision, force });
     if (resolved !== 0) return resolved;
 
     const pending = await pendingMigrations(ctx);
     if (pending.length === 0) {
       ok("no hay migraciones pendientes");
-      return 0;
+    } else {
+      // Se deja asentado qué se va a aplicar ANTES de aplicar nada: si el
+      // proceso se muere en la tercera de cinco, el historial igual dice cuáles
+      // eran las cinco.
+      await ctx.declare(pending.map((file) => file.version));
+
+      for (const file of pending) {
+        info(`${dim("aplicando")} ${displayName(file)}`);
+        const applied = await applyMigration(ctx, file);
+        ok(`${displayName(file)} ${dim(`(${applied.durationMs.toFixed(0)}ms)`)}`);
+      }
+
+      // La base se movió: la huella de antes ya no describe nada.
+      fingerprint = null;
     }
 
-    for (const file of pending) {
-      info(`${dim("aplicando")} ${displayName(file)}`);
-      const applied = await applyMigration(ctx, file);
-      ok(`${displayName(file)} ${dim(`(${applied.durationMs.toFixed(0)}ms)`)}`);
-    }
-    return 0;
+    return finishSchema(ctx, config, fingerprint, skipExport);
   });
-
-  if (exitCode !== 0) return exitCode;
-
-  // Se re-exporta siempre: así el schema refleja la base incluso para una
-  // migración escrita a mano que nunca pasó por el archivo.
-  return skipExport ? 0 : exportCommand(config);
 }
+
+
 
 function findBaseline(config: ResolvedConfig): MigrationFile | null {
   return listMigrationFiles(config.migrationsDir).find((file) => file.name === config.baselineName) ?? null;
