@@ -55,7 +55,7 @@ jobs:
   # Y smoke test genuinos. Es la verificación en Mac que faltaba y que nadie
   # en el equipo tiene que hacer a mano.
   build-darwin-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -74,7 +74,7 @@ jobs:
   # Rosetta, que no viene preinstalada en el runner — se instala antes del
   # smoke test en vez de omitirlo, porque acá si hay cómo probarlo de verdad.
   build-darwin-amd64:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
