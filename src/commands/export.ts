@@ -4,7 +4,7 @@ import { schemaFingerprint, type Fingerprint } from "../schema/fingerprint.ts";
 import { parseMigrationsTable } from "../migrations/table.ts";
 import { exportSchema } from "../psqldef.ts";
 import { reorderForBootstrap } from "../schema/reorder.ts";
-import { fail, ok } from "../ui.ts";
+import { fail, ok, warn } from "../ui.ts";
 
 /**
  * Regenera el archivo de schema desde la base viva.
@@ -62,10 +62,26 @@ export async function finishSchema(
   fingerprint: Fingerprint | null,
   skipExport: boolean,
 ): Promise<number> {
-  const current = fingerprint ?? (await schemaFingerprint(config));
-  if (current != null) await ctx.recordFingerprint(current);
+  // Nada de lo que sigue puede convertir la corrida en un fallo. Para cuando se
+  // llega acá las migraciones ya están aplicadas y registradas; devolver el
+  // código del export hacía que un deploy viera "falló" una base que quedó
+  // bien, y bastaba con UN objeto que psqldef no supiera parsear (un CHECK que
+  // compara dos booleanos) para que pasara en cada corrida. Se avisa y se sigue.
+  try {
+    const current = fingerprint ?? (await schemaFingerprint(config));
+    if (current != null) await ctx.recordFingerprint(current);
 
-  // Se re-exporta siempre: así el schema refleja la base incluso para una
-  // migración escrita a mano que nunca pasó por el archivo.
-  return skipExport ? 0 : exportCommand(config, current ?? undefined);
+    // Se re-exporta siempre: así el schema refleja la base incluso para una
+    // migración escrita a mano que nunca pasó por el archivo.
+    if (skipExport) return 0;
+    if ((await exportCommand(config, current ?? undefined)) === 0) return 0;
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
+  }
+
+  warn(
+    `la base quedó como la dejaron las migraciones, pero no se pudo re-exportar ${config.schemaFile}: ` +
+      "el archivo quedó como estaba. Corré `phoenix export` cuando el error de arriba esté resuelto.",
+  );
+  return 0;
 }

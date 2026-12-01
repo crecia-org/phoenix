@@ -15,7 +15,7 @@ import { versionsCommand } from "./commands/versions.ts";
 import { BusyError } from "./migrations/runner.ts";
 import { bold, dim, fail, info, warn } from "./ui.ts";
 
-export const CLI_VERSION = "0.4.1";
+export const CLI_VERSION = "0.4.2";
 
 /** Salida cuando hay otra corrida con el lock. Distinto de 1 a propósito:
  *  un script de CI puede reintentar ante esto y NO ante un fallo real. */
