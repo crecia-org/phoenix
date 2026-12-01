@@ -99,6 +99,12 @@ de control: si el SQL falla no queda registrada, y si queda registrada es porque
 pasó. `-- migrate:up transaction:false` desactiva eso, y es lo único que permite
 un `CREATE INDEX CONCURRENTLY` (que es justo lo que el linter recomienda).
 
+Al terminar, `migrate` y `rollback` re-exportan el schema. Si ese export falla
+(psqldef no sabe parsear algún objeto, o no está disponible), se avisa y el
+comando **igual sale con 0**: las migraciones ya quedaron aplicadas y
+registradas, y un deploy no debe leer como fallida una base que quedó bien.
+`phoenix export` solo sí sale con el error.
+
 ## Una corrida a la vez
 
 `migrate` y `rollback` toman un **advisory lock de Postgres** antes de tocar
